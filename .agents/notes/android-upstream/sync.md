@@ -12,7 +12,7 @@ git diff <last-synced> futo/master --binary --ignore-submodules=all > .tmp/upstr
 git apply --3way --directory=apps/android-keyboard .tmp/upstream.patch
 ```
 
-Last synced upstream commit: `7d61ab413` (2026-11-02), previous base `70a5d390c`. Use it as
+Last synced upstream commit: `e9f169b2b` (2026-12-02), previous base `7d61ab413`. Use it as
 `<last-synced>` next time and update this note. Submodules are bumped separately: take upstream's
 pin for any submodule its code depends on (futo-swipe follows the HF `prod` branch, not `main`;
 upstream code names the model directories), and the remote's latest for the rest.
