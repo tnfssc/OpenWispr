@@ -929,9 +929,8 @@ fun ActionBar(
                             Spacer(modifier = Modifier.weight(1.0f))
                         }
 
-                        if(inlineSuggestions.isEmpty()) {
-                            PinnedActionItems(onActionActivated, onActionAltActivated)
-                        }
+                        // Keep pinned actions (such as voice input) visible alongside inline suggestions.
+                        PinnedActionItems(onActionActivated, onActionAltActivated)
                     }
                 }
             }
