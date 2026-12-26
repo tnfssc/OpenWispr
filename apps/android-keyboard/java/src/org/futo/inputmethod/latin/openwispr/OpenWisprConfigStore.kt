@@ -1,6 +1,7 @@
 package org.futo.inputmethod.latin.openwispr
 
 import android.content.Context
+import app.openwispr.LocalSpeechRuntime
 import app.openwispr.OpenWisprConfig
 import app.openwispr.OpenWisprProvider
 import app.openwispr.SecretBox
@@ -15,6 +16,7 @@ import org.futo.inputmethod.latin.uix.setSetting
 
 object OpenWisprSettingKeys {
     val PROVIDER = SettingsKey(stringPreferencesKey("openwispr_provider"), OpenWisprProvider.GROQ.name)
+    val LOCAL_MODEL_ID = SettingsKey(stringPreferencesKey("openwispr_local_model_id"), OpenWisprConfig.DEFAULT_LOCAL_MODEL)
     val GROQ_MODEL = SettingsKey(stringPreferencesKey("openwispr_groq_model"), OpenWisprConfig.DEFAULT_GROQ_MODEL)
     val OPEN_ROUTER_MODEL = SettingsKey(stringPreferencesKey("openwispr_openrouter_model"), OpenWisprConfig.DEFAULT_OPEN_ROUTER_MODEL)
     val LANGUAGE = SettingsKey(stringPreferencesKey("openwispr_language"), "")
@@ -40,18 +42,24 @@ object OpenWisprConfigStore {
                 read(OpenWisprSettingKeys.OPEN_ROUTER_REFINEMENT_MODEL),
                 read(OpenWisprSettingKeys.REFINEMENT_PROMPT),
             )
+        val localModelId = read(OpenWisprSettingKeys.LOCAL_MODEL_ID)
+        val localRuntime = LocalSpeechRuntime.get(context)
+        val rawRefinementProvider = enumValue(
+            read(OpenWisprSettingKeys.REFINEMENT_PROVIDER),
+            OpenWisprProvider.GROQ,
+        )
+        val refinementProvider = if (rawRefinementProvider.isRemote) rawRefinementProvider else OpenWisprProvider.GROQ
         return OpenWisprConfig(
             provider = enumValue(read(OpenWisprSettingKeys.PROVIDER), OpenWisprProvider.GROQ),
             groqApiKey = secrets.groqApiKey,
             openRouterApiKey = secrets.openRouterApiKey,
             groqModel = read(OpenWisprSettingKeys.GROQ_MODEL),
             openRouterModel = openRouterModel,
+            localModelId = localModelId,
+            localModelInstalled = localRuntime.models.isInstalled(localModelId),
             language = read(OpenWisprSettingKeys.LANGUAGE),
             refinementEnabled = read(OpenWisprSettingKeys.REFINEMENT_ENABLED),
-            refinementProvider = enumValue(
-                read(OpenWisprSettingKeys.REFINEMENT_PROVIDER),
-                OpenWisprProvider.GROQ,
-            ),
+            refinementProvider = refinementProvider,
             groqRefinementModel = read(OpenWisprSettingKeys.GROQ_REFINEMENT_MODEL),
             openRouterRefinementModel = openRouterRefinementModel,
             refinementPrompt = refinementPrompt,
@@ -61,15 +69,36 @@ object OpenWisprConfigStore {
 
     suspend fun save(context: Context, config: OpenWisprConfig) {
         context.setSetting(OpenWisprSettingKeys.PROVIDER, config.provider.name)
+        context.setSetting(OpenWisprSettingKeys.LOCAL_MODEL_ID, config.localModelId.trim())
         context.setSetting(OpenWisprSettingKeys.GROQ_MODEL, config.groqModel.trim())
         context.setSetting(OpenWisprSettingKeys.OPEN_ROUTER_MODEL, config.openRouterModel.trim())
         context.setSetting(OpenWisprSettingKeys.LANGUAGE, config.language.trim())
         context.setSetting(OpenWisprSettingKeys.REFINEMENT_ENABLED, config.refinementEnabled)
-        context.setSetting(OpenWisprSettingKeys.REFINEMENT_PROVIDER, config.refinementProvider.name)
+        val safeRefinementProvider = if (config.refinementProvider.isRemote) config.refinementProvider else OpenWisprProvider.GROQ
+        context.setSetting(OpenWisprSettingKeys.REFINEMENT_PROVIDER, safeRefinementProvider.name)
         context.setSetting(OpenWisprSettingKeys.GROQ_REFINEMENT_MODEL, config.groqRefinementModel.trim())
         context.setSetting(OpenWisprSettingKeys.OPEN_ROUTER_REFINEMENT_MODEL, config.openRouterRefinementModel.trim())
         context.setSetting(OpenWisprSettingKeys.REFINEMENT_PROMPT, config.refinementPrompt.trim())
         OpenWisprSecretStore.write(context, config.groqApiKey.trim(), config.openRouterApiKey.trim())
+    }
+
+    /** Pre-warms the selected local neural ASR model asynchronously so the first dictation is instant. */
+    fun warmUpLocalModelIfSelected(context: Context) {
+        val appContext = context.applicationContext
+        Thread(
+            {
+                runCatching {
+                    val config = load(appContext)
+                    if (config.provider == OpenWisprProvider.LOCAL && config.localModelInstalled) {
+                        LocalSpeechRuntime.get(appContext).engine.warmUpAsync(config.localModelId)
+                    }
+                }
+            },
+            "openwispr-local-warmup-check",
+        ).apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private inline fun <reified T : Enum<T>> enumValue(raw: String, fallback: T): T =

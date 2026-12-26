@@ -12,6 +12,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.MicrophoneDirection
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -76,6 +78,7 @@ data class AudioRecognizerSettings(
     val transcriptionBackend: AudioTranscriptionBackend,
     val recordingConfiguration: RecordingSettings,
     val livePreview: AudioPreview? = null,
+    val speechDetectorFactory: (() -> SpeechDetector)? = null,
 )
 
 class AudioRecognizer(
@@ -86,6 +89,8 @@ class AudioRecognizer(
 ) {
     private var isRecording = false
     private var recorder: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
 
     private val canExpandSpace = settings.recordingConfiguration.canExpandSpace
     private val useVAD = settings.recordingConfiguration.silenceTimeoutMs > 0
@@ -188,11 +193,19 @@ class AudioRecognizer(
         }
     }
 
+    private fun releaseAudioEffects() {
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+    }
+
     fun reset() {
         settings.livePreview?.close()
         recorder?.stop()
         recorderJob?.cancel()
 
+        releaseAudioEffects()
         recorder?.release()
         recorder = null
 
@@ -258,19 +271,53 @@ class AudioRecognizer(
 
     @Throws(SecurityException::class)
     private fun createAudioRecorder(): AudioRecord {
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            16000,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            16000 * 2 * 5
-        )
+        fun open(source: Int): AudioRecord? {
+            val candidate = AudioRecord(
+                source,
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                SAMPLE_RATE_HZ * 2 * 5,
+            )
+            return if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                candidate
+            } else {
+                candidate.release()
+                null
+            }
+        }
+
+        val recorder = open(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            ?: open(MediaRecorder.AudioSource.MIC)
+            ?: AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                SAMPLE_RATE_HZ * 2 * 5,
+            )
 
         this.recorder = recorder
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             recorder.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
         }
+
+        releaseAudioEffects()
+        echoCanceler = runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+            } else {
+                null
+            }
+        }.getOrNull()
+        noiseSuppressor = runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            } else {
+                null
+            }
+        }.getOrNull()
 
         return recorder
     }
@@ -286,7 +333,11 @@ class AudioRecognizer(
         return false
     }
 
-    private suspend fun recordingJob(recorder: AudioRecord, vad: VadModel?) {
+    private suspend fun recordingJob(
+        recorder: AudioRecord,
+        vad: VadModel?,
+        speechDetector: SpeechDetector?,
+    ) {
         var hasTalked = false
         var anyNoiseAtAll = false
 
@@ -302,6 +353,8 @@ class AudioRecognizer(
         val vadSampleBuffer = ShortBuffer.allocate(480)
         var numConsecutiveNonSpeech = 0
         var numConsecutiveSpeech = 0
+        var detectorNonSpeechMs = 0
+        var lastResetStartSoundEndsAt = -1
 
         // Meter syllables every 20 ms; 100 ms chunks lose consonants and short pauses.
         val samples = ShortArray(SAMPLE_RATE_HZ / 50)
@@ -315,7 +368,11 @@ class AudioRecognizer(
             val isRunningOutOfSpace =
                 (pcmSamples.remaining() < samples.size) && !expandSpaceIfAllowed()
 
-            val hasNotTalkedRecently = hasTalked && (numConsecutiveNonSpeech > silenceFramesBeforeStop) && useVAD
+            val hasNotTalkedRecently = hasTalked && useVAD && if (speechDetector != null) {
+                detectorNonSpeechMs >= settings.recordingConfiguration.silenceTimeoutMs
+            } else {
+                numConsecutiveNonSpeech > silenceFramesBeforeStop
+            }
             if (isRunningOutOfSpace || hasNotTalkedRecently) {
                 yield()
                 withContext(Dispatchers.Main) {
@@ -325,7 +382,16 @@ class AudioRecognizer(
             }
 
             // Run VAD
-            if(useVAD && vad != null) {
+            var detectorSpeech = false
+            if (speechDetector != null) {
+                val currentSoundEnd = startSoundEndsAt
+                val willPassStartSound = (pcmSamples.position() + nRead) > currentSoundEnd
+                if (willPassStartSound && currentSoundEnd > 0 && lastResetStartSoundEndsAt != currentSoundEnd) {
+                    speechDetector.reset()
+                    lastResetStartSoundEndsAt = currentSoundEnd
+                }
+                detectorSpeech = speechDetector.accept(samples, nRead)
+            } else if (useVAD && vad != null) {
                 var remainingSamples = nRead
                 var offset = 0
                 while (remainingSamples > 0) {
@@ -363,11 +429,23 @@ class AudioRecognizer(
             if (!startSoundPassed) {
                 numConsecutiveSpeech = 0
                 numConsecutiveNonSpeech = 0
+                detectorNonSpeechMs = 0
             }
 
             val rms = pcmRms(samples, nRead)
 
-            if (startSoundPassed && ((rms > 0.01) || (numConsecutiveSpeech > 8))) {
+            if (speechDetector != null) {
+                val chunkMs = ((nRead * 1000L) / SAMPLE_RATE_HZ).toInt().coerceAtLeast(1)
+                if (startSoundPassed) {
+                    if (detectorSpeech) {
+                        hasTalked = true
+                        speechDetected = true
+                        detectorNonSpeechMs = 0
+                    } else if (hasTalked) {
+                        detectorNonSpeechMs += chunkMs
+                    }
+                }
+            } else if (startSoundPassed && ((rms > 0.01) || (numConsecutiveSpeech > 8))) {
                 hasTalked = true
                 speechDetected = true
             }
@@ -415,6 +493,19 @@ class AudioRecognizer(
                     }
                     pcmSamples.put(samples, 0, nRead2)
                     settings.livePreview?.accept(samples, nRead2)
+                    if (speechDetector != null) {
+                        val isSpeechDrain = speechDetector.accept(samples, nRead2)
+                        val drainMs = ((nRead2 * 1000L) / SAMPLE_RATE_HZ).toInt().coerceAtLeast(1)
+                        if (pcmSamples.position() > startSoundEndsAt) {
+                            if (isSpeechDrain) {
+                                hasTalked = true
+                                speechDetected = true
+                                detectorNonSpeechMs = 0
+                            } else if (hasTalked) {
+                                detectorNonSpeechMs += drainMs
+                            }
+                        }
+                    }
                 } else {
                     break
                 }
@@ -453,12 +544,17 @@ class AudioRecognizer(
 
             recorderJob = lifecycleScope.launch {
                 withContext(Dispatchers.Default) {
-                    if(useVAD) {
+                    val detectorFactory = settings.speechDetectorFactory
+                    if (detectorFactory != null) {
+                        detectorFactory().use { detector ->
+                            recordingJob(recorder, null, detector)
+                        }
+                    } else if (useVAD) {
                         createVad().use { vad ->
-                            recordingJob(recorder, vad)
+                            recordingJob(recorder, vad, null)
                         }
                     } else {
-                        recordingJob(recorder, null)
+                        recordingJob(recorder, null, null)
                     }
                 }
             }

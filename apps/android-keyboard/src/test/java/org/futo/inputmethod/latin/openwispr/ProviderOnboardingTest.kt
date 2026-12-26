@@ -18,5 +18,9 @@ class ProviderOnboardingTest {
         assertEquals("Create OpenRouter API key", openRouter.action)
         assertTrue(openRouter.message.contains("NVIDIA Parakeet"))
         assertTrue(openRouter.message.contains("Qwen 3.6 27B"))
+
+        val local = providerOnboardingDetails(OpenWisprProvider.LOCAL)
+        assertTrue(local.message.contains("Parakeet"))
+        assertTrue(local.message.contains("No API key"))
     }
 }

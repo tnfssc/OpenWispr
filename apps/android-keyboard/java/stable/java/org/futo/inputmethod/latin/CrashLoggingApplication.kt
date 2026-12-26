@@ -18,6 +18,7 @@ import androidx.core.content.edit
 import org.acra.builder.ReportBuilder
 import org.acra.config.CoreConfigurationBuilder
 import org.acra.data.CrashReportDataFactory
+import org.futo.inputmethod.latin.openwispr.OpenWisprConfigStore
 import org.futo.inputmethod.latin.settings.Settings
 import org.futo.inputmethod.latin.uix.isDirectBootUnlocked
 import org.futo.inputmethod.latin.uix.settings.LocalDataStoreCache
@@ -96,6 +97,13 @@ class CrashLoggingApplication : Application() /*, Configuration.Provider*/ {
             acraInitialized = true
         } else {
             println("Skipping ACRA, as user is locked")
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        if (isDirectBootUnlocked) {
+            OpenWisprConfigStore.warmUpLocalModelIfSelected(this)
         }
     }
 

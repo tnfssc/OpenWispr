@@ -14,6 +14,7 @@ import java.util.UUID
 
 class OpenWisprTranscriptionBackend(
     private val config: OpenWisprConfig,
+    private val localTranscriber: LocalSpeechTranscriber? = null,
     private val connectionFactory: (String) -> HttpURLConnection = {
         URL(it).openConnection() as HttpURLConnection
     },
@@ -26,18 +27,36 @@ class OpenWisprTranscriptionBackend(
         sampleCount: Int,
         sampleRateHz: Int,
     ): String {
-        require(config.isConfigured) { "Configure ${config.provider.displayName} before dictating" }
+        if (config.provider == OpenWisprProvider.LOCAL) {
+            if (!config.isConfigured) {
+                val spec = LocalAsrModelManager.specFor(config.localModelId)
+                throw LocalAsrException("Download ${spec.name} in Speech provider settings first.")
+            }
+        } else {
+            require(config.isConfigured) { "Configure ${config.provider.displayName} before dictating" }
+        }
         require(sampleCount in 1..samples.size) { "Recorded audio is empty" }
         cancelled = false
 
         val raw = when (config.provider) {
+            OpenWisprProvider.LOCAL -> transcribeLocally(samples, sampleCount, sampleRateHz)
             OpenWisprProvider.GROQ -> transcribeWithGroq(samples, sampleCount, sampleRateHz)
             OpenWisprProvider.OPEN_ROUTER -> transcribeWithOpenRouter(samples, sampleCount, sampleRateHz)
-        }.trim()
+        }.let(TranscriptFilter::clean)
         check(!cancelled) { "Dictation cancelled" }
         if (!isMeaningful(raw)) return ""
 
         return if (config.refinementEnabled) refine(raw).ifBlank { raw } else raw
+    }
+
+    private fun transcribeLocally(
+        samples: ShortArray,
+        sampleCount: Int,
+        sampleRateHz: Int,
+    ): String {
+        val engine = localTranscriber
+            ?: throw LocalAsrException("On-device speech engine is unavailable.")
+        return engine.transcribe(config.localModelId, samples, sampleCount, sampleRateHz)
     }
 
     override fun cancel() {
@@ -108,8 +127,8 @@ class OpenWisprTranscriptionBackend(
         if (key.isEmpty() || model.isEmpty() || prompt.isEmpty()) return transcript
 
         val endpoint = when (provider) {
-            OpenWisprProvider.GROQ -> GROQ_CHAT_ENDPOINT
             OpenWisprProvider.OPEN_ROUTER -> OPEN_ROUTER_CHAT_ENDPOINT
+            else -> GROQ_CHAT_ENDPOINT
         }
         val request = JSONObject()
             .put("model", model)

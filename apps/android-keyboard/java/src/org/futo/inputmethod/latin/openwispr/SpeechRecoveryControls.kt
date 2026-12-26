@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import app.openwispr.FailedSpeechStore
+import app.openwispr.LocalSpeechRuntime
 import app.openwispr.OpenWisprTranscriptionBackend
 import app.openwispr.retryFailedSpeech
 import app.openwispr.speechFailureMessage
@@ -53,7 +54,10 @@ fun SpeechRecoveryControls(
                     scope.launch {
                         try {
                             val config = withContext(Dispatchers.IO) { OpenWisprConfigStore.load(context) }
-                            val current = OpenWisprTranscriptionBackend(config)
+                            val current = OpenWisprTranscriptionBackend(
+                                config = config,
+                                localTranscriber = LocalSpeechRuntime.get(context).engine,
+                            )
                             backend = current
                             val recovered = withContext(Dispatchers.IO) { retryFailedSpeech(store, current) }
                             store.discard(recovered.id)

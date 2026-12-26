@@ -121,7 +121,11 @@ fun VoiceSetupTest(progress: VoiceSetupProgress, update: (VoiceSetupProgress) ->
             failure = null
             val config = OpenWisprConfigStore.load(context)
             if (!config.isConfigured) {
-                failure = "Save your provider and API key first."
+                failure = if (config.provider == OpenWisprProvider.LOCAL) {
+                    "Download an on-device model first."
+                } else {
+                    "Save your provider and API key first."
+                }
                 return@Button
             }
             val listener = object : RecognizerViewListener {
@@ -144,9 +148,21 @@ fun VoiceSetupTest(progress: VoiceSetupProgress, update: (VoiceSetupProgress) ->
             }
             view?.cancel()
             view = RecognizerView(context, listener,
-                RecognizerViewSettings(false, false, true, "Check voice settings and try again.",
-                    RecoverableSpeechBackend(OpenWisprTranscriptionBackend(config), store) { failure = it },
-                    RecordingSettings(false, true, true, silenceTimeoutMs = 0)), lifecycle)
+                RecognizerViewSettings(
+                    shouldShowVerboseFeedback = false,
+                    shouldShowInlinePartialResult = false,
+                    shouldAnimateBubble = true,
+                    failureMessage = "Check voice settings and try again.",
+                    transcriptionBackend = RecoverableSpeechBackend(
+                        OpenWisprTranscriptionBackend(
+                            config = config,
+                            localTranscriber = LocalSpeechRuntime.get(context).engine,
+                        ),
+                        store,
+                    ) { failure = it },
+                    recordingConfiguration = RecordingSettings(false, true, true, silenceTimeoutMs = 0),
+                    speechDetectorFactory = { NeuralSileroVad(context) },
+                ), lifecycle)
             recording = true
             view?.reset()
             view?.start()

@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.Preferences
 import androidx.core.content.edit
 //import androidx.work.Configuration
+import org.futo.inputmethod.latin.openwispr.OpenWisprConfigStore
 import org.futo.inputmethod.latin.uix.isDirectBootUnlocked
 
 class CrashLoggingApplication : Application() /*, Configuration.Provider*/ {
@@ -40,6 +41,13 @@ class CrashLoggingApplication : Application() /*, Configuration.Provider*/ {
             } catch(e: Exception) {
                 e.printStackTrace()
             }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        if (isDirectBootUnlocked) {
+            OpenWisprConfigStore.warmUpLocalModelIfSelected(this)
         }
     }
 }

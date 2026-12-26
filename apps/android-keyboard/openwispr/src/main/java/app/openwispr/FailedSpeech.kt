@@ -14,10 +14,14 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 
 class ProviderHttpException(val status: Int) : IOException("Provider request failed ($status)")
+class LocalAsrException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 fun speechFailureMessage(error: Exception): String = when {
+    error is LocalAsrException ->
+        error.message?.takeIf(String::isNotBlank)
+            ?: "On-device transcription failed. Check your downloaded model in voice settings."
     error is IllegalArgumentException ->
-        "Save a provider and API key in voice settings, then retry."
+        "Save a speech provider in voice settings, then retry."
     error is ProviderHttpException && error.status in listOf(401, 403) ->
         "The provider rejected your API key. Check the key in voice settings, then retry."
     error is UnknownHostException || error is ConnectException || error is SocketTimeoutException ->

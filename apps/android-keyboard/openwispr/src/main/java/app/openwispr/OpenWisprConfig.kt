@@ -1,8 +1,17 @@
 package app.openwispr
 
-enum class OpenWisprProvider(val displayName: String) {
-    GROQ("Groq"),
-    OPEN_ROUTER("OpenRouter"),
+enum class OpenWisprProvider(
+    val displayName: String,
+    val isRemote: Boolean = true,
+) {
+    LOCAL("On-Device", isRemote = false),
+    GROQ("Groq", isRemote = true),
+    OPEN_ROUTER("OpenRouter", isRemote = true),
+    ;
+
+    companion object {
+        val remoteEntries: List<OpenWisprProvider> = listOf(GROQ, OPEN_ROUTER)
+    }
 }
 
 data class OpenWisprConfig(
@@ -11,6 +20,8 @@ data class OpenWisprConfig(
     val openRouterApiKey: String = "",
     val groqModel: String = DEFAULT_GROQ_MODEL,
     val openRouterModel: String = DEFAULT_OPEN_ROUTER_MODEL,
+    val localModelId: String = DEFAULT_LOCAL_MODEL,
+    val localModelInstalled: Boolean = false,
     val language: String = "",
     val refinementEnabled: Boolean = false,
     val refinementProvider: OpenWisprProvider = OpenWisprProvider.GROQ,
@@ -27,24 +38,31 @@ data class OpenWisprConfig(
 
     val refinementModel: String
         get() = when (refinementProvider) {
-            OpenWisprProvider.GROQ -> groqRefinementModel
             OpenWisprProvider.OPEN_ROUTER -> openRouterRefinementModel
+            else -> groqRefinementModel
         }
 
     val isConfigured: Boolean
-        get() = apiKey.isNotBlank() && model.isNotBlank()
+        get() = when (provider) {
+            OpenWisprProvider.LOCAL -> localModelInstalled && localModelId.isNotBlank()
+            OpenWisprProvider.GROQ, OpenWisprProvider.OPEN_ROUTER ->
+                apiKey.isNotBlank() && model.isNotBlank()
+        }
 
     fun keyFor(value: OpenWisprProvider): String = when (value) {
+        OpenWisprProvider.LOCAL -> ""
         OpenWisprProvider.GROQ -> groqApiKey
         OpenWisprProvider.OPEN_ROUTER -> openRouterApiKey
     }
 
     fun modelFor(value: OpenWisprProvider): String = when (value) {
+        OpenWisprProvider.LOCAL -> localModelId
         OpenWisprProvider.GROQ -> groqModel
         OpenWisprProvider.OPEN_ROUTER -> openRouterModel
     }
 
     companion object {
+        const val DEFAULT_LOCAL_MODEL = LocalAsrModelManager.MODEL_PARAKEET_V3
         const val DEFAULT_GROQ_MODEL = "whisper-large-v3-turbo"
         const val DEFAULT_OPEN_ROUTER_MODEL = "nvidia/parakeet-tdt-0.6b-v3"
         const val DEFAULT_GROQ_REFINEMENT_MODEL = "qwen/qwen3.6-27b"

@@ -67,3 +67,7 @@
 
 # Keep swipe
 -keep class org.futo.ml.inference.** { *; }
+
+# Keep sherpa-onnx JNI classes for on-device ASR and Silero VAD
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**

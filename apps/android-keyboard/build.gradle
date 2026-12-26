@@ -368,7 +368,7 @@ android {
     }
 
     aaptOptions {
-        noCompress 'dict'
+        noCompress 'dict', 'onnx'
     }
 
     packagingOptions {

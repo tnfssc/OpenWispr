@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import app.openwispr.FailedSpeechStore
+import app.openwispr.LocalSpeechRuntime
+import app.openwispr.NeuralSileroVad
 import app.openwispr.OpenWisprConfig
 import app.openwispr.OpenWisprTranscriptionBackend
 import app.openwispr.RecoverableSpeechBackend
@@ -34,9 +36,16 @@ val FLOATING_MIC_BUBBLE = SettingsKey(
     default = true
 )
 
+/** Auto-hide the floating bubble in banking, UPI, wallet, and authenticator apps. */
+val FLOATING_MIC_HIDE_IN_BANKING_APPS = SettingsKey(
+    key = booleanPreferencesKey("floating_mic_hide_in_banking_apps"),
+    default = true
+)
+
 /**
  * A recognizer that records with the user's voice settings and transcribes through the configured
- * provider. Audio that fails to transcribe is kept in [failedSpeech]; [onFailure] gets the reason.
+ * provider (on-device sherpa-onnx or remote). Audio that fails to transcribe is kept in
+ * [failedSpeech]; [onFailure] gets the reason.
  */
 fun openWisprRecognizer(
     context: Context,
@@ -51,7 +60,14 @@ fun openWisprRecognizer(
     lifecycleScope = scope,
     listener = listener,
     settings = AudioRecognizerSettings(
-        transcriptionBackend = RecoverableSpeechBackend(OpenWisprTranscriptionBackend(config), failedSpeech, onFailure),
+        transcriptionBackend = RecoverableSpeechBackend(
+            OpenWisprTranscriptionBackend(
+                config = config,
+                localTranscriber = LocalSpeechRuntime.get(context).engine,
+            ),
+            failedSpeech,
+            onFailure,
+        ),
         recordingConfiguration = RecordingSettings(
             preferBluetoothMic = context.getSetting(PREFER_BLUETOOTH),
             requestAudioFocus = context.getSetting(AUDIO_FOCUS),
@@ -59,5 +75,6 @@ fun openWisprRecognizer(
             silenceTimeoutMs = context.getSetting(VAD_SILENCE_TIMEOUT_MS),
         ),
         livePreview = livePreview,
+        speechDetectorFactory = { NeuralSileroVad(context) },
     ),
 )

@@ -2,13 +2,17 @@ package org.futo.inputmethod.latin.openwispr
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -18,6 +22,7 @@ import app.openwispr.FieldWriter
 import app.openwispr.FloatingBubble
 import app.openwispr.KeyboardBridge
 import app.openwispr.OpenWisprConfig
+import app.openwispr.ProtectedAppMatcher
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -67,6 +72,21 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
     private var bubbleEnabled = true
     /** The user asked to type by voice only; the keyboard stays hidden everywhere but password fields. */
     private var hideKeyboard = false
+    private var hideInBankingApps = true
+    private var deviceLocked = false
+    private var foregroundPackage = ""
+    private var inProtectedApp = false
+
+    private val lockscreenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val lockedNow = when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> true
+                else -> isDeviceLocked()
+            }
+            updateLockState(lockedNow)
+        }
+    }
+    private var lockscreenReceiverRegistered = false
 
     private val preferences by lazy { getSharedPreferences("openwispr_floating_mic", Context.MODE_PRIVATE) }
 
@@ -77,8 +97,12 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
             ::onTouchDown, ::onTouchAbandoned)
         // ModelOutputSanitizer reads the keyboard locale; the keyboard may not have started yet.
         RichInputMethodManager.init(applicationContext)
+        OpenWisprConfigStore.warmUpLocalModelIfSelected(this)
         hideKeyboard = preferences.getBoolean(KeyHideKeyboard, false)
         bubbleEnabled = getSetting(FLOATING_MIC_BUBBLE)
+        hideInBankingApps = getSetting(FLOATING_MIC_HIDE_IN_BANKING_APPS)
+        deviceLocked = isDeviceLocked()
+        registerLockscreenReceiver()
         scope.launch {
             getSettingFlow(FLOATING_MIC_BUBBLE).collect { enabled ->
                 // The keyboard's toggle cannot show a toast of its own (see FloatingBubble.note), so confirm here.
@@ -89,11 +113,29 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
                 refresh()
             }
         }
+        scope.launch {
+            getSettingFlow(FLOATING_MIC_HIDE_IN_BANKING_APPS).collect { enabled ->
+                hideInBankingApps = enabled
+                updateProtectedAppState(foregroundPackage)
+                refresh()
+            }
+        }
         refresh()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event != null && field.onAccessibilityEvent(event)) return
+        val lockedNow = isDeviceLocked()
+        if (lockedNow != deviceLocked) {
+            updateLockState(lockedNow)
+        }
+        if (event != null) {
+            val pkg = event.packageName?.toString().orEmpty()
+            if (pkg.isNotEmpty() && pkg != packageName && pkg != "com.android.systemui" && pkg != "android") {
+                foregroundPackage = pkg
+                updateProtectedAppState(pkg)
+            }
+            if (field.onAccessibilityEvent(event)) return
+        }
         refresh()
     }
 
@@ -107,11 +149,58 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
     override fun onDestroy() {
         // reset, not cancel: the cancel callback would touch windows of a dead service.
         recognizer?.reset()
+        unregisterLockscreenReceiver()
         runCatching { setKeyboardHidden(false) }
         bubble?.destroy()
         soundPlayer?.close()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return false
+        return km.isKeyguardLocked || km.isDeviceLocked
+    }
+
+    private fun updateLockState(locked: Boolean) {
+        if (deviceLocked == locked) return
+        deviceLocked = locked
+        if (locked) {
+            recognizer?.cancel()
+        }
+        refresh()
+    }
+
+    private fun updateProtectedAppState(pkg: String) {
+        val protectedNow = hideInBankingApps && ProtectedAppMatcher.isProtected(pkg)
+        if (inProtectedApp == protectedNow) return
+        inProtectedApp = protectedNow
+        if (protectedNow && phase == DictationPhase.Idle) {
+            recognizer?.cancel()
+        }
+    }
+
+    private fun registerLockscreenReceiver() {
+        if (lockscreenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_USER_UNLOCKED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(lockscreenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(lockscreenReceiver, filter)
+            }
+            lockscreenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterLockscreenReceiver() {
+        if (!lockscreenReceiverRegistered) return
+        lockscreenReceiverRegistered = false
+        runCatching { unregisterReceiver(lockscreenReceiver) }
     }
 
     private fun refresh() {
@@ -120,9 +209,11 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
         // the bubble, so the keyboard comes back for them; anywhere else the always-present bubble
         // offers "Show keyboard".
         val passwordFocused = field.focusedField()?.isPassword == true
-        setKeyboardHidden(bubbleEnabled && hideKeyboard && !passwordFocused)
-        // The bubble stays put whatever has focus, so it is always where the user left it.
-        if (bubbleEnabled) bubble?.show() else bubble?.remove()
+        val suppressOverlay = deviceLocked || inProtectedApp
+        setKeyboardHidden(bubbleEnabled && hideKeyboard && !passwordFocused && !suppressOverlay)
+        // The bubble stays put outside lockscreen and protected banking apps so banking apps never
+        // reject touches due to FLAG_WINDOW_IS_OBSCURED.
+        if (bubbleEnabled && !suppressOverlay) bubble?.show() else bubble?.remove()
     }
 
     private fun setKeyboardHidden(hidden: Boolean) {
@@ -136,6 +227,8 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
     /** Opening the mic takes a moment, so start it as the finger lands rather than when it lifts. */
     private fun onTouchDown() {
         if (phase != DictationPhase.Idle || recognizer != null) return
+        if (deviceLocked || isDeviceLocked() || inProtectedApp) return
+        if (field.focusedField()?.isPassword == true) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         val config = OpenWisprConfigStore.load(this)
         val failedSpeech = FailedSpeechStore(noBackupFilesDir)
@@ -180,6 +273,11 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
     }
 
     private fun startDictation() {
+        if (deviceLocked || isDeviceLocked()) return
+        if (field.focusedField()?.isPassword == true) {
+            note("Dictation is disabled in password fields.")
+            return
+        }
         val config = OpenWisprConfigStore.load(this)
         val failedSpeech = FailedSpeechStore(noBackupFilesDir)
         val blocker = when {

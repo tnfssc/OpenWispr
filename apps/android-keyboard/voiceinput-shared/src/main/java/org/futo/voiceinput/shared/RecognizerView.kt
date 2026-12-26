@@ -34,6 +34,7 @@ data class RecognizerViewSettings(
     val transcriptionBackend: AudioTranscriptionBackend,
     val recordingConfiguration: RecordingSettings,
     val livePreview: AudioPreview? = null,
+    val speechDetectorFactory: (() -> SpeechDetector)? = null,
 )
 
 private val VerboseAnnotations = hashMapOf(
@@ -234,6 +235,7 @@ class RecognizerView(
             transcriptionBackend = settings.transcriptionBackend,
             recordingConfiguration = settings.recordingConfiguration,
             livePreview = settings.livePreview,
+            speechDetectorFactory = settings.speechDetectorFactory,
         )
     )
 
