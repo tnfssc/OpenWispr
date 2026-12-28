@@ -1,8 +1,11 @@
-# <img width="30" height="30" alt="OpenWispr" src="assets/heading-icon.png" /> openwispr-gnome-extension
+# <img width="30" height="30" alt="OpenWispr" src="assets/heading-icon.png" /> openwispr-gnome-extension (Deprecated)
+
+> [!WARNING]
+> **Deprecated:** OpenWispr for GNOME is no longer actively maintained. For voice dictation on Linux (as well as macOS and Windows), use **[Hex](https://github.com/anomalyco/hex)** instead.
+>
+> Looking for Android? **[OpenWispr Keyboard for Android](../android-keyboard)** remains actively maintained.
 
 [![Gnome Extensions](https://img.shields.io/badge/Install-Now-4a86cf?style=for-the-badge&logo=gnome)](https://extensions.gnome.org/extension/9314/openwispr-gnome-extension/)
-
-Also checkout [OpenWispr for macOS](https://github.com/tnfssc/OpenWispr)
 
 <img width="160" alt="openwispr logo" src="./openwispr.png" />
 

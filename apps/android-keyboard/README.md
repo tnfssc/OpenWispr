@@ -19,7 +19,7 @@ To get updates automatically, use [Obtainium](https://github.com/ImranR98/Obtain
 
 To add it by hand instead, add `https://github.com/tnfssc/OpenWispr` and set:
 
-- **Filter release titles by regular expression:** `^OpenWispr Keyboard ` (the repository also publishes GNOME and macOS releases)
+- **Filter release titles by regular expression:** `^OpenWispr Keyboard ` (the repository also contains historical GNOME and macOS releases)
 - **Fallback to older releases:** on
 - **Version extraction regular expression:** `\d+\.\d+\.\d+` (tags are `keyboard-vX.Y.Z`, the app reports `vX.Y.Z`)
 

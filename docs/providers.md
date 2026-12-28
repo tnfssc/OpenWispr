@@ -16,8 +16,8 @@ All clients use the same default cleanup instructions: preserve meaning, voice, 
 
 Clients may support local transcription and user-configured remote providers. The exact provider availability is documented in each client:
 
-- **Android keyboard**: On-Device neural ASR via `sherpa-onnx` (downloadable INT8 **NVIDIA Parakeet TDT 0.6B v3**, **Parakeet TDT 0.6B v2**, and **Moonshine Base EN**) plus Groq and OpenRouter. Bundled neural **Silero VAD** runs locally on-device for speech and silence detection.
-- **GNOME and macOS**: Local `whisper-cli` plus Groq, OpenRouter, and OpenAI-compatible remote providers.
+- **Android keyboard (Active)**: On-Device neural ASR via `sherpa-onnx` (downloadable INT8 **NVIDIA Parakeet TDT 0.6B v3**, **Parakeet TDT 0.6B v2**, and **Moonshine Base EN**) plus Groq and OpenRouter. Bundled neural **Silero VAD** runs locally on-device for speech and silence detection.
+- **GNOME and macOS (Deprecated — use [Hex](https://github.com/anomalyco/hex) on desktop)**: Local `whisper-cli` plus Groq, OpenRouter, and OpenAI-compatible remote providers.
 
 Before enabling a remote provider, users must understand that recorded audio and, when enabled, transcript cleanup requests are sent to that provider. Keyboard typing, prediction, and swipe processing remain local to the Android keyboard. No client should imply that a remote provider is private or local.
 

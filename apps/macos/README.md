@@ -1,5 +1,9 @@
-# OpenWispr for macOS
+# OpenWispr for macOS (Deprecated)
 
+> [!WARNING]
+> **Deprecated:** OpenWispr for macOS is no longer actively maintained. For voice dictation on macOS (as well as Linux and Windows), use **[Hex](https://github.com/anomalyco/hex)** instead.
+>
+> Looking for Android? **[OpenWispr Keyboard for Android](../android-keyboard)** remains actively maintained.
 
 A native macOS menu bar dictation app inspired by the [OpenWispr GNOME flow](../gnome).
 
