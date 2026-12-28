@@ -67,13 +67,24 @@ class NeuralSileroVad(
         if (vad == null) {
             return fallbackVad?.isSpeech(samples, safeCount) ?: false
         }
-        val floats = SpeechAudioUtil.shortsToFloatArray(samples, safeCount)
-        vad.acceptWaveform(floats)
-        // Drain completed segments so Silero's internal queue never grows during long-form dictation.
-        while (!vad.empty()) {
-            vad.pop()
+        return runCatching {
+            val floats = SpeechAudioUtil.shortsToFloatArray(samples, safeCount)
+            vad.acceptWaveform(floats)
+            // Drain completed segments so Silero's internal queue never grows during long-form dictation.
+            // Track if a short utterance both started and finished within this chunk.
+            var hadCompletedSegment = false
+            while (!vad.empty()) {
+                vad.pop()
+                hadCompletedSegment = true
+            }
+            hadCompletedSegment || vad.isSpeechDetected()
+        }.getOrElse { err ->
+            Log.w(TAG, "Silero VAD failed at runtime; switching to EnergyVad", err)
+            sileroVad = null
+            runCatching { vad.release() }
+            val fallback = fallbackVad ?: EnergyVad(sampleRate = SAMPLE_RATE).also { fallbackVad = it }
+            fallback.isSpeech(samples, safeCount)
         }
-        return vad.isSpeechDetected()
     }
 
     override fun reset() {

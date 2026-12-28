@@ -121,4 +121,21 @@ class FailedSpeechTest {
         store.discard()
     }
 
+    @Test fun outOfMemoryErrorPreservesRecordedSpeech() = runBlocking {
+        val store = store()
+        var reported: String? = null
+        val backend = RecoverableSpeechBackend(
+            backend { throw OutOfMemoryError("native onnx alloc failed") },
+            store,
+        ) { reported = it }
+
+        val failure = runCatching { backend.transcribe(shortArrayOf(12, -34, 56), 3, 16000) }.exceptionOrNull()
+        assertTrue(failure is OutOfMemoryError)
+        assertTrue(store.exists())
+        assertArrayEquals(shortArrayOf(12, -34, 56), store.load().samples)
+        assertTrue(reported.orEmpty().contains("memory", ignoreCase = true))
+        assertTrue(store.message().contains("memory", ignoreCase = true))
+        store.discard()
+    }
+
 }

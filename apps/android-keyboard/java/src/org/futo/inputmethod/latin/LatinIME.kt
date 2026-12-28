@@ -1,6 +1,7 @@
 package org.futo.inputmethod.latin
 
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -55,9 +56,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import app.openwispr.LocalSpeechRuntime
 import org.futo.inputmethod.accessibility.AccessibilityUtils
 import org.futo.inputmethod.engine.ExpandableSuggestionBarConfiguration
 import org.futo.inputmethod.engine.IMEManager
+import org.futo.inputmethod.latin.openwispr.OpenWisprConfigStore
 import org.futo.inputmethod.engine.general.WordLearner
 import org.futo.inputmethod.latin.SuggestedWords.SuggestedWordInfo
 import app.openwispr.KeyboardBridge
@@ -490,6 +493,7 @@ class LatinIME : InputMethodServiceCompose(), LatinIMELegacy.SuggestionStripCont
         }
 
         uixManager.onCreate()
+        OpenWisprConfigStore.warmUpLocalModelIfSelected(this)
 
         Settings.getInstance().settingsChangedListeners.add { oldSettings, newSettings ->
             val differs = (oldSettings.mActionKeyId != newSettings.mActionKeyId)
@@ -819,11 +823,17 @@ class LatinIME : InputMethodServiceCompose(), LatinIMELegacy.SuggestionStripCont
     override fun onLowMemory() {
         super.onLowMemory()
         uixManager.cleanUpPersistentStates()
+        LocalSpeechRuntime.get(this).engine.unloadIfIdle()
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         uixManager.cleanUpPersistentStates()
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            LocalSpeechRuntime.get(this).engine.unloadIfIdle()
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)

@@ -18,8 +18,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.openwispr.DictationPhase
 import app.openwispr.FailedSpeechStore
+import app.openwispr.LocalSpeechRuntime
 import app.openwispr.OnDeviceSpeechPreview
 import app.openwispr.OpenWisprConfig
+import app.openwispr.OpenWisprProvider
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.futo.inputmethod.latin.R
 import org.futo.inputmethod.latin.uix.Action
@@ -56,9 +59,13 @@ object InlineDictation {
     private var soundPlayer: SoundPlayer? = null
 
     fun toggle(manager: KeyboardManagerForAction) {
-        session?.let {
-            it.finish()
-            return
+        session?.let { active ->
+            if (!active.isAlive()) {
+                active.forceDiscard()
+            } else {
+                if (active.isRecording) active.finish()
+                return
+            }
         }
         val context = manager.getContext()
         val config = OpenWisprConfigStore.load(context)
@@ -68,12 +75,23 @@ object InlineDictation {
             return
         }
         val sounds = soundPlayer ?: SoundPlayer(context.applicationContext).also { soundPlayer = it }
-        session = Session(manager, config, sounds).also { it.start() }
+        val next = Session(manager, config, sounds)
+        session = next
+        try {
+            next.start()
+        } catch (error: Throwable) {
+            next.failStartup(error)
+        }
     }
 
     /** A key typed mid-dictation can't reach the field, so it means "done talking" instead. */
     fun onKeyPressed() {
-        session?.finish()
+        val active = session ?: return
+        if (!active.isAlive()) {
+            active.forceDiscard()
+        } else if (active.isRecording) {
+            active.finish()
+        }
     }
 
     /** The field or keyboard went away; the transaction is no longer valid. */
@@ -83,7 +101,7 @@ object InlineDictation {
 
     private class Session(
         private val manager: KeyboardManagerForAction,
-        config: OpenWisprConfig,
+        private val config: OpenWisprConfig,
         private val sounds: SoundPlayer,
     ) : AudioRecognizerListener {
         private val context = manager.getContext()
@@ -97,6 +115,12 @@ object InlineDictation {
             context, manager.getLifecycleScope(), this, config, failedSpeech, localPreview(config),
         ) { failure = it }
 
+        val isRecording: Boolean
+            get() = !done && recognizer.isRecordingActive
+
+        fun isAlive(): Boolean =
+            !done && manager.getLifecycleScope().isActive && recognizer.isRunning
+
         private fun localPreview(config: OpenWisprConfig): AudioPreview? {
             if (Build.VERSION.SDK_INT < 33) return null
             val language = config.language.trim().ifBlank {
@@ -106,6 +130,11 @@ object InlineDictation {
         }
 
         fun start() {
+            // If the on-device model was unloaded under memory pressure while idle, reload it in
+            // parallel while the user speaks so transcription stays instant.
+            if (config.provider == OpenWisprProvider.LOCAL && config.localModelInstalled) {
+                LocalSpeechRuntime.get(context).engine.warmUpAsync(config.localModelId)
+            }
             // Show the listening state at once; the mic takes a moment to open.
             phase.value = DictationPhase.Recording
             level.floatValue = 0f
@@ -115,7 +144,30 @@ object InlineDictation {
 
         fun finish() = recognizer.finish()
 
-        fun cancel() = recognizer.cancel()
+        fun cancel() {
+            if (done) return
+            recognizer.cancel()
+            // Guard against a dead lifecycle or partial start that never invoked cancelled().
+            if (!done) {
+                runCatching { transaction.discardPartial() }
+                end()
+            }
+        }
+
+        fun forceDiscard() {
+            runCatching { recognizer.reset() }
+            runCatching { transaction.discardPartial() }
+            end()
+        }
+
+        fun failStartup(error: Throwable) {
+            runCatching { recognizer.reset() }
+            runCatching { transaction.discardPartial() }
+            end()
+            pendingFailure = failure ?: error.message?.takeIf(String::isNotBlank)
+                ?: "Could not start the microphone. Please try again."
+            manager.activateAction(VoiceInputPanelAction)
+        }
 
         private fun end() {
             done = true

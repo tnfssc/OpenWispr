@@ -78,5 +78,6 @@ fun openWisprRecognizer(
         ),
         livePreview = livePreview,
         speechDetectorFactory = { NeuralSileroVad(context) },
+        onRecordingError = onFailure,
     ),
 )

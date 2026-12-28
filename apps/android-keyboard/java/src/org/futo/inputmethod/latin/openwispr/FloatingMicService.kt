@@ -6,6 +6,7 @@ import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -21,7 +22,9 @@ import app.openwispr.FailedSpeechStore
 import app.openwispr.FieldWriter
 import app.openwispr.FloatingBubble
 import app.openwispr.KeyboardBridge
+import app.openwispr.LocalSpeechRuntime
 import app.openwispr.OpenWisprConfig
+import app.openwispr.OpenWisprProvider
 import app.openwispr.ProtectedAppMatcher
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -144,6 +147,20 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         bubble?.redock()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        LocalSpeechRuntime.get(this).engine.unloadIfIdle()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            LocalSpeechRuntime.get(this).engine.unloadIfIdle()
+        }
     }
 
     override fun onDestroy() {
@@ -299,18 +316,29 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
         failedSpeech: FailedSpeechStore,
         deferAudioFocus: Boolean = false,
     ) {
+        if (config.provider == OpenWisprProvider.LOCAL && config.localModelInstalled) {
+            LocalSpeechRuntime.get(this).engine.warmUpAsync(config.localModelId)
+        }
         target = field.focusedEditable()
         finished = false
         micStarted = false
         failure = null
-        recognizer = openWisprRecognizer(
+        val next = openWisprRecognizer(
             this,
             scope,
             this,
             config,
             failedSpeech,
             deferAudioFocus = deferAudioFocus,
-        ) { failure = it }.also { it.start() }
+        ) { failure = it }
+        recognizer = next
+        try {
+            next.start()
+        } catch (error: Throwable) {
+            runCatching { next.reset() }
+            note(failure ?: "Could not start the microphone. Please try again.")
+            end()
+        }
     }
 
     private fun showRecording() {

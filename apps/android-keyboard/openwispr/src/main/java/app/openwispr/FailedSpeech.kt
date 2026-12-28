@@ -16,10 +16,12 @@ import kotlinx.coroutines.isActive
 class ProviderHttpException(val status: Int) : IOException("Provider request failed ($status)")
 class LocalAsrException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-fun speechFailureMessage(error: Exception): String = when {
+fun speechFailureMessage(error: Throwable): String = when {
     error is LocalAsrException ->
         error.message?.takeIf(String::isNotBlank)
             ?: "On-device transcription failed. Check your downloaded model in voice settings."
+    error is OutOfMemoryError ->
+        "Not enough memory to run the on-device speech model. Close other apps or switch to a smaller model, then retry."
     error is IllegalArgumentException ->
         "Save a speech provider in voice settings, then retry."
     error is ProviderHttpException && error.status in listOf(401, 403) ->
@@ -99,7 +101,7 @@ class RecoverableSpeechBackend(
         cancelled = false
         return try {
             delegate.transcribe(samples, sampleCount, sampleRateHz)
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             if (error is CancellationException || cancelled) throw error
             val message = speechFailureMessage(error)
             val saved = runCatching { store.save(samples, sampleCount, sampleRateHz, message) }.isSuccess
@@ -118,7 +120,7 @@ suspend fun retryFailedSpeech(store: FailedSpeechStore, backend: AudioTranscript
     val speech = store.load()
     val text = try {
         backend.transcribe(speech.samples, speech.samples.size, speech.sampleRateHz)
-    } catch (error: Exception) {
+    } catch (error: Throwable) {
         if (error !is CancellationException && kotlinx.coroutines.currentCoroutineContext().isActive) {
             runCatching { store.updateFailure(speech.id, speechFailureMessage(error)) }
         }

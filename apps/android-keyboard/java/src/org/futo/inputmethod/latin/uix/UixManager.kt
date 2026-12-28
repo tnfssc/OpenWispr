@@ -1701,6 +1701,7 @@ class UixManager(private val latinIME: LatinIME) {
     }
 
     fun onDestroy() {
+        InlineDictation.cancel()
         closeActionWindow()
         persistentStates.values.filterNotNull().forEach {
             it.close()

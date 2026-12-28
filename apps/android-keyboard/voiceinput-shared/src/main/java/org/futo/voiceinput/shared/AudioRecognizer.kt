@@ -83,6 +83,7 @@ data class AudioRecognizerSettings(
     val recordingConfiguration: RecordingSettings,
     val livePreview: AudioPreview? = null,
     val speechDetectorFactory: (() -> SpeechDetector)? = null,
+    val onRecordingError: ((String) -> Unit)? = null,
 )
 
 class AudioRecognizer(
@@ -215,6 +216,12 @@ class AudioRecognizer(
         clearCommunicationDevice()
     }
 
+    val isRecordingActive: Boolean
+        get() = isRecording
+
+    val isRunning: Boolean
+        get() = isRecording || recorderJob?.isActive == true || modelJob?.isActive == true
+
     fun finish() {
         if(!isRecording) return
         onFinishRecording()
@@ -264,38 +271,36 @@ class AudioRecognizer(
     }
 
 
-    @Throws(SecurityException::class)
+    @Throws(SecurityException::class, IllegalStateException::class)
     private fun createAudioRecorder(): AudioRecord {
         fun open(source: Int): AudioRecord? {
-            val candidate = AudioRecord(
-                source,
-                SAMPLE_RATE_HZ,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                SAMPLE_RATE_HZ * 2 * 5,
-            )
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    SAMPLE_RATE_HZ * 2 * 5,
+                )
+            }.getOrNull() ?: return null
             return if (candidate.state == AudioRecord.STATE_INITIALIZED) {
                 candidate
             } else {
-                candidate.release()
+                runCatching { candidate.release() }
                 null
             }
         }
 
         val recorder = open(MediaRecorder.AudioSource.VOICE_RECOGNITION)
             ?: open(MediaRecorder.AudioSource.MIC)
-            ?: AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE_HZ,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                SAMPLE_RATE_HZ * 2 * 5,
-            )
+            ?: throw IllegalStateException("Microphone could not be initialized.")
 
         this.recorder = recorder
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            recorder.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
+            runCatching {
+                recorder.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
+            }
         }
 
         releaseAudioEffects()
@@ -353,11 +358,55 @@ class AudioRecognizer(
 
         // Meter syllables every 20 ms; 100 ms chunks lose consonants and short pauses.
         val samples = ShortArray(SAMPLE_RATE_HZ / 50)
+        var activeRecorder = recorder
+        var reopenedAfterError = false
 
         while (isRecording) {
             yield()
-            val nRead = recorder.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
-            if (nRead <= 0) break
+            val nRead = activeRecorder.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+            if (nRead <= 0) {
+                if (!isRecording) break
+                Log.w("AudioRecognizer", "AudioRecord.read returned $nRead (captured=${pcmSamples.position()})")
+                // AudioFlinger can return ERROR_DEAD_OBJECT after device sleep or audio server restart.
+                // Retry once on the built-in mic before giving up if nothing was captured yet.
+                if (!reopenedAfterError && pcmSamples.position() == 0) {
+                    reopenedAfterError = true
+                    runCatching { activeRecorder.stop() }
+                    releaseAudioEffects()
+                    runCatching { activeRecorder.release() }
+                    clearCommunicationDevice()
+                    val recovered = runCatching {
+                        createAudioRecorder().also { candidate ->
+                            candidate.startRecording()
+                            if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                                runCatching { candidate.release() }
+                                error("AudioRecord did not enter RECORDSTATE_RECORDING")
+                            }
+                        }
+                    }.getOrNull()
+                    if (recovered != null) {
+                        activeRecorder = recovered
+                        this.recorder = recovered
+                        continue
+                    }
+                }
+                if (hasTalked && pcmSamples.position() > 0) {
+                    withContext(Dispatchers.Main) {
+                        if (isRecording) finish()
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        if (isRecording) {
+                            reset()
+                            settings.onRecordingError?.invoke(
+                                "Microphone stopped unexpectedly. Close any app using the mic and try again."
+                            )
+                            listener.modelLoadingFailed()
+                        }
+                    }
+                }
+                return
+            }
             yield()
 
             val isRunningOutOfSpace =
@@ -475,7 +524,7 @@ class AudioRecognizer(
             // 100ms to process 100ms)
             while (true) {
                 yield()
-                val nRead2 = recorder.read(
+                val nRead2 = activeRecorder.read(
                     samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING
                 )
                 if (nRead2 > 0) {
@@ -528,28 +577,54 @@ class AudioRecognizer(
         }
 
         val task = {
-            recorder?.release()
+            runCatching { recorder?.release() }
+            this.recorder = null
 
             val recorder = createAudioRecorder()
 
-            recorder.startRecording()
+            try {
+                recorder.startRecording()
+                if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw IllegalStateException("Microphone did not start recording.")
+                }
+            } catch (error: Throwable) {
+                releaseAudioEffects()
+                runCatching { recorder.release() }
+                this.recorder = null
+                throw error
+            }
             this.recorder = recorder
 
             isRecording = true
 
             recorderJob = lifecycleScope.launch {
-                withContext(Dispatchers.Default) {
-                    val detectorFactory = settings.speechDetectorFactory
-                    if (detectorFactory != null) {
-                        detectorFactory().use { detector ->
-                            recordingJob(recorder, null, detector)
+                try {
+                    withContext(Dispatchers.Default) {
+                        val detectorFactory = settings.speechDetectorFactory
+                        if (detectorFactory != null) {
+                            detectorFactory().use { detector ->
+                                recordingJob(recorder, null, detector)
+                            }
+                        } else if (useVAD) {
+                            createVad().use { vad ->
+                                recordingJob(recorder, vad, null)
+                            }
+                        } else {
+                            recordingJob(recorder, null, null)
                         }
-                    } else if (useVAD) {
-                        createVad().use { vad ->
-                            recordingJob(recorder, vad, null)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (error: Throwable) {
+                    Log.e("AudioRecognizer", "Recording loop failed", error)
+                    withContext(Dispatchers.Main) {
+                        if (isRecording) {
+                            reset()
+                            settings.onRecordingError?.invoke(
+                                "Microphone failed while listening. Please try again."
+                            )
+                            listener.modelLoadingFailed()
                         }
-                    } else {
-                        recordingJob(recorder, null, null)
                     }
                 }
             }
@@ -578,6 +653,12 @@ class AudioRecognizer(
     }
 
     private fun startRecording() {
+        if (!lifecycleScope.isActive) {
+            reset()
+            settings.onRecordingError?.invoke("Keyboard session restarted. Tap the mic again.")
+            listener.modelLoadingFailed()
+            return
+        }
         pcmSamples.clear()
         speechDetected = false
         startSoundEndsAt = START_SOUND_SAMPLES
@@ -591,6 +672,14 @@ class AudioRecognizer(
             unfocusAudio()
             clearCommunicationDevice()
             requestPermission()
+            return
+        } catch (error: Throwable) {
+            Log.e("AudioRecognizer", "Failed to start microphone", error)
+            reset()
+            settings.onRecordingError?.invoke(
+                "Could not start the microphone. Check if another app is using it and try again."
+            )
+            listener.modelLoadingFailed()
             return
         }
 
@@ -610,9 +699,10 @@ class AudioRecognizer(
                 sampleCount = pcmSamples.position(),
                 sampleRateHz = SAMPLE_RATE_HZ,
             ).trim()
-        } catch (_: kotlinx.coroutines.CancellationException) {
-            return
-        } catch (_: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (error: Throwable) {
+            Log.e("AudioRecognizer", "Transcription failed", error)
             if (!kotlinx.coroutines.currentCoroutineContext().isActive) return
             withContext(Dispatchers.Main) {
                 reset()

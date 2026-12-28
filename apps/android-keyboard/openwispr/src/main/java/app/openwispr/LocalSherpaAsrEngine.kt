@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 fun interface LocalSpeechTranscriber {
     fun transcribe(modelId: String, samples: ShortArray, sampleCount: Int, sampleRateHz: Int): String
@@ -29,6 +30,7 @@ class LocalSherpaAsrEngine(
     private val modelManager: LocalAsrModelManager,
 ) : LocalSpeechTranscriber {
     private val lock = Any()
+    private val activeTranscriptions = AtomicInteger(0)
     private val warmExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "openwispr-sherpa-warm").apply { isDaemon = true }
     }
@@ -81,26 +83,51 @@ class LocalSherpaAsrEngine(
         sampleRateHz: Int = SpeechAudioUtil.DEFAULT_SAMPLE_RATE,
     ): String {
         if (samples.isEmpty()) return ""
-        val rec = ensureLoaded(modelId)
-        val t0 = System.currentTimeMillis()
-        val rawText = try {
-            synchronized(lock) {
-                val stream = rec.createStream()
-                try {
-                    stream.acceptWaveform(samples, sampleRateHz)
-                    rec.decode(stream)
-                    rec.getResult(stream).text
-                } finally {
-                    runCatching { stream.release() }
+        activeTranscriptions.incrementAndGet()
+        return try {
+            val rec = ensureLoaded(modelId)
+            val t0 = System.currentTimeMillis()
+            val rawText = try {
+                synchronized(lock) {
+                    val stream = rec.createStream()
+                    try {
+                        stream.acceptWaveform(samples, sampleRateHz)
+                        rec.decode(stream)
+                        rec.getResult(stream).text
+                    } finally {
+                        runCatching { stream.release() }
+                    }
                 }
+            } catch (error: OutOfMemoryError) {
+                unload()
+                throw LocalAsrException(
+                    "Not enough memory to run on-device transcription. Close other apps or switch to a smaller model, then retry.",
+                    error,
+                )
+            } catch (error: Throwable) {
+                throw LocalAsrException("On-device transcription failed: ${error.message ?: "runtime error"}", error)
             }
-        } catch (error: Throwable) {
-            throw LocalAsrException("On-device transcription failed: ${error.message ?: "runtime error"}", error)
+            val elapsedMs = System.currentTimeMillis() - t0
+            val audioMs = (samples.size * 1000L) / sampleRateHz.coerceAtLeast(1)
+            Log.i(TAG, "Decoded ${audioMs}ms audio in ${elapsedMs}ms ($modelId)")
+            TranscriptFilter.clean(rawText)
+        } finally {
+            activeTranscriptions.decrementAndGet()
         }
-        val elapsedMs = System.currentTimeMillis() - t0
-        val audioMs = (samples.size * 1000L) / sampleRateHz.coerceAtLeast(1)
-        Log.i(TAG, "Decoded ${audioMs}ms audio in ${elapsedMs}ms ($modelId)")
-        return TranscriptFilter.clean(rawText)
+    }
+
+    /**
+     * Releases native ONNX weights on a background thread when the OS signals severe memory
+     * pressure and no dictation is currently transcribing. Next dictation reloads seamlessly.
+     */
+    fun unloadIfIdle() {
+        if (activeTranscriptions.get() > 0 || loadedModelId == null) return
+        warmExecutor.execute {
+            if (activeTranscriptions.get() == 0) {
+                Log.i(TAG, "Unloading local ASR model ($loadedModelId) under memory pressure")
+                unload()
+            }
+        }
     }
 
     fun unload(onlyIfModelId: String? = null) {
@@ -171,6 +198,17 @@ class LocalSherpaAsrEngine(
         val t0 = System.currentTimeMillis()
         val created = try {
             OfflineRecognizer(assetManager = null, config = config)
+        } catch (oom: OutOfMemoryError) {
+            Log.w(TAG, "OOM loading ${spec.name}; running GC and retrying once", oom)
+            System.gc()
+            try {
+                OfflineRecognizer(assetManager = null, config = config)
+            } catch (retryError: Throwable) {
+                throw LocalAsrException(
+                    "Not enough memory to load ${spec.name}. Close other apps or switch to Moonshine Base, then retry.",
+                    retryError,
+                )
+            }
         } catch (error: Throwable) {
             throw LocalAsrException("Could not load ${spec.name}: ${error.message ?: "model load error"}", error)
         }
