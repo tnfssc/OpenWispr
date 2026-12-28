@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.SensorPrivacyManager
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -72,6 +71,11 @@ data class RecordingSettings(
     val canExpandSpace: Boolean,
     /** Stop after this much silence once speech was heard; 0 disables auto-stop. */
     val silenceTimeoutMs: Int,
+    /**
+     * Wait to pause media until [AudioRecognizer.acquireAudioFocus] is called. Used by the
+     * floating mic so touching the bubble to drag or long-press does not interrupt playback.
+     */
+    val deferAudioFocus: Boolean = false,
 )
 
 data class AudioRecognizerSettings(
@@ -102,7 +106,8 @@ class AudioRecognizer(
     private var modelJob: Job? = null
     private var speechDetected = false
 
-    private var focusRequest: AudioFocusRequest? = null
+    private val recordingAudioFocus = RecordingAudioFocus.create(context)
+    @Volatile private var focusDeferred = settings.recordingConfiguration.deferAudioFocus
 
     private var communicationDevice = "unknown"
     private var communicationDeviceSet = false
@@ -114,34 +119,22 @@ class AudioRecognizer(
     @Volatile private var startSoundEndsAt = START_SOUND_SAMPLES
 
     private fun focusAudio() {
-        unfocusAudio()
-
-        if(!settings.recordingConfiguration.requestAudioFocus) return
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                focusRequest =
-                    AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                        .build()
-                audioManager.requestAudioFocus(focusRequest!!)
-            }
-        }catch(e: Exception) {
-            e.printStackTrace()
-        }
+        if (!settings.recordingConfiguration.requestAudioFocus) return
+        recordingAudioFocus.acquire()
     }
 
     private fun unfocusAudio() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                if (focusRequest != null) {
-                    audioManager.abandonAudioFocusRequest(focusRequest!!)
-                }
-                focusRequest = null
-            }
-        }catch(e: Exception) {
-            e.printStackTrace()
+        recordingAudioFocus.release()
+    }
+
+    /**
+     * Pauses active media when recording was started with [RecordingSettings.deferAudioFocus].
+     * Safe to call more than once.
+     */
+    fun acquireAudioFocus() {
+        focusDeferred = false
+        if (isRecording) {
+            focusAudio()
         }
     }
 
@@ -202,15 +195,17 @@ class AudioRecognizer(
 
     fun reset() {
         settings.livePreview?.close()
-        recorder?.stop()
+        val activeRecorder = recorder
+        recorder = null
+        runCatching { activeRecorder?.stop() }
         recorderJob?.cancel()
 
         releaseAudioEffects()
-        recorder?.release()
-        recorder = null
+        runCatching { activeRecorder?.release() }
 
         modelJob?.cancel()
         isRecording = false
+        focusDeferred = settings.recordingConfiguration.deferAudioFocus
 
         settings.transcriptionBackend.cancel()
         speechDetected = false
@@ -586,16 +581,22 @@ class AudioRecognizer(
         pcmSamples.clear()
         speechDetected = false
         startSoundEndsAt = START_SOUND_SAMPLES
+        if (!focusDeferred) {
+            focusAudio()
+        }
         val device = try {
             createRecorderAndJob(settings.recordingConfiguration.preferBluetoothMic)
         } catch (e: SecurityException) {
             // It's possible we may have lost permission, so let's just ask for permission again
+            unfocusAudio()
             clearCommunicationDevice()
             requestPermission()
             return
         }
 
-        focusAudio()
+        if (!focusDeferred) {
+            focusAudio()
+        }
         settings.livePreview?.start(SAMPLE_RATE_HZ)
 
         listener.recordingStarted(device)
@@ -635,14 +636,24 @@ class AudioRecognizer(
         isRecording = false
         val recording = recorderJob
         recording?.cancel()
-        recorder?.stop()
+        val activeRecorder = recorder
+        recorder = null
+        runCatching { activeRecorder?.stop() }
         settings.livePreview?.close()
+
+        unfocusAudio()
+        clearCommunicationDevice()
 
         listener.processing()
 
         modelJob = lifecycleScope.launch {
-            // Freeze the final PCM snapshot before handing its reusable array to the provider.
-            recording?.join()
+            try {
+                // Freeze the final PCM snapshot before handing its reusable array to the provider.
+                recording?.join()
+            } finally {
+                releaseAudioEffects()
+                runCatching { activeRecorder?.release() }
+            }
             if (!speechDetected) {
                 listener.finished("")
             } else {

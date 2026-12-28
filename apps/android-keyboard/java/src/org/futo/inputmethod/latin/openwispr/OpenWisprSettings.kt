@@ -54,6 +54,7 @@ fun openWisprRecognizer(
     config: OpenWisprConfig,
     failedSpeech: FailedSpeechStore,
     livePreview: AudioPreview? = null,
+    deferAudioFocus: Boolean = false,
     onFailure: (String) -> Unit,
 ) = AudioRecognizer(
     context = context,
@@ -73,6 +74,7 @@ fun openWisprRecognizer(
             requestAudioFocus = context.getSetting(AUDIO_FOCUS),
             canExpandSpace = context.getSetting(CAN_EXPAND_SPACE),
             silenceTimeoutMs = context.getSetting(VAD_SILENCE_TIMEOUT_MS),
+            deferAudioFocus = deferAudioFocus,
         ),
         livePreview = livePreview,
         speechDetectorFactory = { NeuralSileroVad(context) },

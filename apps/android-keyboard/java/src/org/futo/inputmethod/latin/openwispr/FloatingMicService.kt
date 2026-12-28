@@ -234,7 +234,7 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
         val failedSpeech = FailedSpeechStore(noBackupFilesDir)
         if (failedSpeech.exists() || !config.isConfigured) return
         armed = true
-        record(config, failedSpeech)
+        record(config, failedSpeech, deferAudioFocus = true)
     }
 
     private fun onTouchAbandoned() {
@@ -245,6 +245,7 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
     private fun onTap() {
         if (armed) {
             armed = false
+            recognizer?.acquireAudioFocus()
             if (micStarted) showRecording()
             return
         }
@@ -293,18 +294,29 @@ class FloatingMicService : AccessibilityService(), AudioRecognizerListener {
         record(config, failedSpeech)
     }
 
-    private fun record(config: OpenWisprConfig, failedSpeech: FailedSpeechStore) {
+    private fun record(
+        config: OpenWisprConfig,
+        failedSpeech: FailedSpeechStore,
+        deferAudioFocus: Boolean = false,
+    ) {
         target = field.focusedEditable()
         finished = false
         micStarted = false
         failure = null
-        recognizer = openWisprRecognizer(this, scope, this, config, failedSpeech) { failure = it }
-            .also { it.start() }
+        recognizer = openWisprRecognizer(
+            this,
+            scope,
+            this,
+            config,
+            failedSpeech,
+            deferAudioFocus = deferAudioFocus,
+        ) { failure = it }.also { it.start() }
     }
 
     private fun showRecording() {
         // Not on touch-down: a long press must still offer to undo the previous dictation.
         field.forgetLast()
+        recognizer?.acquireAudioFocus()
         val sound = getSetting(ENABLE_SOUND)
         if (sound) soundPlayer?.playStartSound()
         recognizer?.startSoundPlayed(sound)
